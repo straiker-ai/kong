@@ -138,8 +138,11 @@ return {
           -- A digest of the preamble plus the first user message. Stable across the
           -- turns of one conversation because a transcript grows at the END, so
           -- neither of those two inputs changes as the conversation goes on.
+          --
+          -- Also what allows a `session_id` stated in the body to be used. The
+          -- client's session HEADERS are read either way.
           type = "boolean", default = true,
-          description = "Derive a stable session id when the client sends no header.",
+          description = "Read or derive a session id from the body when no session header is sent.",
       } },
 
       { debug_preamble = {

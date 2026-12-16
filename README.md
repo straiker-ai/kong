@@ -68,6 +68,53 @@ In **`access`**, on every request, the plugin:
 
 Afterwards, in `response` (buffered) or `body_filter` + `log` (streaming), it scores the model's answer and — in buffered mode only — replaces it if the verdict is a block.
 
+### What it tells Straiker about the client
+
+The copy of the request sent to Straiker carries a `network` block with what the client's own headers say about it. Nothing is added to the request Kong forwards upstream. A `network` or `gateway` block the client put in its own request body is replaced, never merged, so only what the plugin itself read reaches Straiker under those names.
+
+| Field | From | Notes |
+|---|---|---|
+| `network.user_agent` | `User-Agent` | First 200 characters. Bytes outside printable ASCII become `?` |
+| `network.session_affinity` | `x-session-affinity` | The client's id for the conversation |
+| `network.parent_session_id` | `x-parent-session-id` | Sent by a subagent: the conversation that launched it |
+| `network.client_session_id` | `x-opencode-session-id` | The speaking agent's own id, where the client sends one |
+
+A session header is relayed only when it is a plain token of 8 to 200 characters (letters, digits, `_`, `-`, `.`, `:`). Anything else is ignored. On the answer the same block rides on the nested `request`.
+
+The plugin does not interpret these values. They are set by the caller, so treat them as a hint about the client, not as proof of it.
+
+### What it tells Straiker about the gateway
+
+The same copy carries a `gateway` block, so the release a deployment runs can be read from its own traffic.
+
+| Field | Value |
+|---|---|
+| `gateway.type` | `kong` |
+| `gateway.version` | The Kong version, as `kong.version` reports it. On Kong AI Gateway this is the Kong Gateway release underneath |
+| `gateway.ai_gateway_version` | The Kong AI Gateway version. Absent on Kong Gateway |
+| `gateway.plugin_version` | This plugin's version |
+
+On the answer it rides on the nested `request`, beside `network`.
+
+### Sessions
+
+A request is filed under the first of these that is present:
+
+1. `x-claude-code-session-id`, which Claude Code sends. Like the other session headers, it is used only when it is a plain token.
+2. `session_id` in the request body.
+3. `x-parent-session-id`. A subagent names the conversation that launched it, so its turns join that conversation's session.
+4. `x-session-id`.
+5. `x-session-affinity`.
+6. A derived id: a digest of the caller, the system prompt and the first user message.
+
+Steps 2 and 6 read the body, and `session_from_body: false` turns them off. The headers apply either way.
+
+The headers in steps 3 to 5 are used as the client sent them, so they have to look like an id: a plain token of 8 to 200 characters. A short fixed word such as `main` is ignored, because an application that sent it for every user would put all of them in one session. `x-claude-code-session-id` may be shorter.
+
+The plugin does not check that an id is unique. Two callers that send the same id share a session.
+
+### Blocks
+
 A block is **HTTP 200** carrying an Anthropic-shaped assistant turn with `stop_reason: end_turn` and the policy text as its content. It is not a 4xx: Claude Code treats 403 as an auth failure and prompts for re-login, and retries 5xx. Alert on the verdict header, never on HTTP status.
 
 ### The verdict header
@@ -159,7 +206,7 @@ Declare `protocols: ["http", "https"]` on each route. With no `protocols`, Kong 
 | `upstream_api_key` | No | — | Model credential the **gateway** holds, injected on the way out. Vault-referenceable |
 | `upstream_key_header` | No | `x-api-key` | Header to carry it. `x-api-key` for Anthropic, `authorization` for OpenAI-style |
 | `user_ref` | No | — | Fallback attribution, used only when no Kong Consumer is resolved. On an authenticated route the Consumer wins. Vault-referenceable |
-| `session_from_body` | No | `true` | Derive a stable session id when the client sends no header |
+| `session_from_body` | No | `true` | Read `session_id` from the body, or derive a stable session id, when the client sends no session header. See [Sessions](#sessions) |
 | `debug_preamble` | No | `false` | Log the system-prompt shape and lead, to explain client resolution. **Prints prompt content to the Kong log** |
 | `client` | No | — | Optional `x-s6r-client`. Leave unset on a shared gateway; set it on a single-app route |
 | `agent_ref` | No | — | Optional `x-s6r-agent`. Names **one** agent; scope it to a route |
@@ -339,7 +386,7 @@ docker build -f Dockerfile.konnect -t kong-straiker:latest .
 ### LuaRocks
 
 ```sh
-luarocks make kong-plugin-straiker-0.14.0-1.rockspec
+luarocks make kong-plugin-straiker-0.15.0-1.rockspec
 export KONG_PLUGINS=bundled,straiker
 kong reload
 ```
@@ -347,7 +394,7 @@ kong reload
 From a release (when published):
 
 ```sh
-luarocks install https://github.com/straiker-ai/kong/releases/download/v0.14.0/kong-plugin-straiker-0.14.0-1.all.rock
+luarocks install https://github.com/straiker-ai/kong/releases/download/v0.15.0/kong-plugin-straiker-0.15.0-1.all.rock
 ```
 
 ### Konnect hybrid
@@ -452,6 +499,16 @@ You want HTTP 200 and `x-straiker-verdict: allow`. Keep `max_tokens` generous wh
 
 ---
 
+## Upgrading from 0.14.0
+
+No config changes.
+
+- **The plugin now tells Straiker about the client.** The `User-Agent` and three session headers are added to the copy of the request sent to Straiker. See [What it tells Straiker about the client](#what-it-tells-straiker-about-the-client). If your policy on what leaves the gateway lists fields, add these.
+- **The plugin now tells Straiker its own version and Kong's.** See [What it tells Straiker about the gateway](#what-it-tells-straiker-about-the-gateway).
+- **Session ids change for clients that send `x-parent-session-id`, `x-session-id` or `x-session-affinity`.** Those requests used to get a derived id. They are now filed under the client's own id, and a subagent is filed in the session of the conversation that launched it. See [Sessions](#sessions). A conversation in progress during the upgrade continues in a new session.
+- **A malformed `x-claude-code-session-id` is now ignored.** The header is used only when it is a plain token of up to 200 characters, which every Claude Code session id is. Any other value is dropped, and the session is chosen as if the header were absent.
+- **Clients that send a well-formed `x-claude-code-session-id`, and clients that send no session header, are otherwise unchanged.**
+
 ## Upgrading from 0.13.0
 
 No config changes.
@@ -555,6 +612,7 @@ A system prompt only names a client Straiker has a marker for; anything unrecogn
 ## Security considerations
 
 - **Attribution is only as trustworthy as the route's auth.** On an authenticated route the plugin reads the Kong Consumer, so each turn names the actual caller. With no auth plugin there is no caller to name and it falls back to the static `user_ref`, which identifies the integration rather than a person. The plugin deliberately does **not** read an `x-consumer-username` request header: on an unauthenticated route that would let a caller choose the name recorded against their own traffic. Put `key-auth`, JWT, mTLS, or OIDC on any route whose attribution you intend to rely on.
+- **The `User-Agent` and the session headers are whatever the caller sends.** A caller can claim to be another client, or name any session id it likes, exactly as it already can with `x-claude-code-session-id`. Use them to group and describe traffic, not to decide who a caller is.
 - Store `api_key` and `upstream_api_key` in a Kong vault. Both fields are referenceable; `request-transformer`'s headers are not, which is why the upstream credential belongs here.
 - **`debug_preamble: true` writes prompt content to the node's error log**, where anyone with log access can read it and log shipping will retain it. Use it to validate an install, then turn it off.
 - Alert on `x-straiker-verdict: degraded` and `unknown` so a degraded control is visible. Neither shows up as an HTTP error.
