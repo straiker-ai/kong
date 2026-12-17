@@ -80,7 +80,7 @@ local http  = require "resty.http"
 -- a captured request and a captured relay. A provider where ai-proxy genuinely
 -- reshapes the traffic would hand us its translation on both halves. If the raw
 -- client bytes must be guaranteed, keep ai-proxy off that route.
-local Straiker = { PRIORITY = 760, VERSION = "0.14.0" }
+local Straiker = { PRIORITY = 760, VERSION = "0.15.0" }
 
 -- ⚠️ **Kong's plugin sandbox is an allowlist, and two things this file used are not
 -- on it.** A handler delivered by the control plane (a Konnect custom policy of type
@@ -242,6 +242,120 @@ local function hint_headers(conf, session)
   return headers
 end
 
+-- --------------------------------------------------------------------------
+-- What the client says about itself: its User-Agent and its own session headers.
+--
+-- Relayed to Straiker as they arrived, under `network` on the DETECT payload only.
+-- Nothing here is interpreted. Which client a User-Agent names is the service's
+-- decision, so a new client never needs a new plugin release.
+--
+-- ⚠️ **These are caller-set header values on their way into a JSON body, so they are
+-- cleaned before they get there.** cjson writes a string's bytes as they are, and a
+-- header may carry bytes that are not UTF-8, and one such byte makes the whole
+-- payload invalid JSON. So the User-Agent keeps printable ASCII only. A session
+-- header that is not a plain token is ignored rather than repaired, because a
+-- repaired id could collide with another conversation's.
+-- --------------------------------------------------------------------------
+local USER_AGENT_MAX = 200
+local SESSION_ID_MAX = 200
+-- A client's own session id is used as it was sent, so it also has to look like one.
+-- An application that sends one short fixed word for every user (`main`, `default`)
+-- would otherwise file all of its users under a single session. `x-claude-code-session-id`
+-- is exempt: it has always been taken at any length.
+local SESSION_ID_MIN = 8
+
+local function client_user_agent()
+  local ua = kong.request.get_header("user-agent")
+  if type(ua) ~= "string" or ua == "" then return nil end
+  -- Cut first: a cut that lands inside a multi-byte character leaves bytes the
+  -- substitution below then replaces.
+  ua = string.gsub(string.sub(ua, 1, USER_AGENT_MAX), "[^ -~]", "?")
+  return ua
+end
+
+local function client_session_header(name, min)
+  local value = kong.request.get_header(name)
+  if type(value) ~= "string" or #value < (min or 1) or #value > SESSION_ID_MAX then
+    return nil
+  end
+  if not string.find(value, "^[%w_%.:%-]+$") then return nil end
+  return value
+end
+
+-- Three headers, because coding agents do not agree on one:
+--
+--   x-session-affinity     the conversation's id. Some clients send the id of the
+--                          agent that is speaking, others the id of the conversation
+--                          that started it.
+--   x-parent-session-id    sent by a subagent only: the conversation that launched it.
+--   x-opencode-session-id  the speaking agent's own id, where the client sends one.
+--
+-- Read in `access`, where the request exists, and kept on `ngx.ctx` for the answer.
+local function client_network()
+  local net = {
+    user_agent        = client_user_agent(),
+    session_affinity  = client_session_header("x-session-affinity", SESSION_ID_MIN),
+    parent_session_id = client_session_header("x-parent-session-id", SESSION_ID_MIN),
+    client_session_id = client_session_header("x-opencode-session-id", SESSION_ID_MIN),
+  }
+  if net.user_agent or net.session_affinity or net.parent_session_id
+     or net.client_session_id then
+    return net
+  end
+  return nil
+end
+
+-- Sets `network` on a body bound for Straiker to what this plugin read off the
+-- request, and nothing else.
+--
+-- ⚠️ **A `network` block the body already carried is dropped, not merged.** The body
+-- is what the caller typed. Merged, a key this plugin never reads (`ip`, say) would
+-- reach Straiker looking like something the gateway observed.
+local function with_network(ctx, body)
+  local observed = ctx.straiker_network
+  if not observed then
+    body.network = nil
+    return body
+  end
+  local net = {}
+  for k, v in pairs(observed) do net[k] = v end
+  body.network = net
+  return body
+end
+
+-- ⚠️ **On Kong AI Gateway `kong.version` is not the product's version.** It is the
+-- Kong Gateway release underneath, and AI Gateway 2.2 and 2.3 both answer the same
+-- 3.15 value. The product's own version is in Kong's metadata there and absent on
+-- Kong Gateway, which is also how the two are told apart.
+--
+-- Guarded: a handler delivered by the control plane runs in Kong's plugin sandbox,
+-- which allows `require` for a short list of modules only. Where this one is refused
+-- the field is left out.
+local AI_GATEWAY_VERSION
+do
+  local ok, meta = pcall(require, "kong.meta")
+  local version = ok and type(meta) == "table" and meta.aigw_version
+  if version ~= nil and version ~= false and tostring(version) ~= "" then
+    AI_GATEWAY_VERSION = tostring(version)
+  end
+end
+
+-- What is relaying this request: the gateway, its version and this plugin's version.
+-- Sent on every payload so the release a deployment runs can be read from its own
+-- traffic, which is how to tell who still needs an upgrade.
+--
+-- Replaces a `gateway` block the body already carried, for the same reason as
+-- `network`. Merged, a caller on plain Kong Gateway, where this plugin sets no
+-- `ai_gateway_version`, could add one and be counted as running an AI Gateway release.
+local function with_gateway(body)
+  local info = { type = "kong", plugin_version = Straiker.VERSION }
+  local version = kong.version
+  if type(version) == "string" and version ~= "" then info.version = version end
+  if AI_GATEWAY_VERSION then info.ai_gateway_version = AI_GATEWAY_VERSION end
+  body.gateway = info
+  return body
+end
+
 -- The identity a relayed body cannot carry, added to the DETECT payload only.
 --
 -- ⚠️ **Neither of these travels upstream.** The model sees the client's bytes
@@ -303,24 +417,47 @@ local function message_text(m)
   return table.concat(parts, "\n")
 end
 
--- A session id for a conversation that states none.
+-- The session a request belongs to. In order:
 --
--- The header first: Claude Code sends `x-claude-code-session-id` and it is the
--- client's own id, so it survives load balancing. Falling back to a digest keeps
--- surfaces that send no header -- the desktop app among them -- from being given a
--- fresh, synthetic session on every request, which groups nothing.
-local function conversation_id(conf, req)
-  local supplied = kong.request.get_header("x-claude-code-session-id")
-  if supplied and supplied ~= "" then return supplied end
-  if not conf.session_from_body then return nil end
+--   1. `x-claude-code-session-id`. Claude Code's own id, so it survives load balancing.
+--      Ignored, like 3 and 4, when it is not a plain token.
+--   2. `session_id` in the body, when the client states one there.
+--   3. `x-parent-session-id`. A subagent names the conversation that launched it, and
+--      filing it there keeps one piece of work in one session instead of two.
+--   4. `x-session-id`. The plain name several clients and gateways use for the
+--      conversation's id.
+--   5. `x-session-affinity`. The client's id for the conversation.
+--   6. A digest of the caller, the preamble and the first user message. It keeps
+--      surfaces that send none of the above -- the desktop app among them -- from being
+--      given a fresh, synthetic session on every request, which groups nothing.
+--
+-- ⚠️ **3 comes before 4 and 5 on purpose.** A subagent's `x-session-affinity` is its
+-- OWN id in some client versions and its parent's in others. Its `x-parent-session-id`
+-- means the parent in both, so reading it first gives the same answer either way.
+--
+-- 2 and 6 read the body and are what `session_from_body` switches off. 1, 3, 4 and 5
+-- are headers and apply either way. `net` is what `client_network()` returned.
+local function conversation_id(conf, req, net)
+  -- Through the same check as the other session headers: taken as it came, a value
+  -- with one byte that is not UTF-8 would make the payload invalid.
+  local supplied = client_session_header("x-claude-code-session-id")
+  if supplied then return supplied end
 
   -- The client's own id, when it states one. Only reachable on the REQUEST half:
   -- on the response envelope the body is nested under `request`, and the session is
   -- read from the top level only -- so lifting it here is what keeps both halves of
   -- one turn under the same session.
-  if type(req.session_id) == "string" and req.session_id ~= "" then
+  if conf.session_from_body and type(req.session_id) == "string"
+     and req.session_id ~= "" then
     return req.session_id
   end
+
+  if net and net.parent_session_id then return net.parent_session_id end
+  local stated = client_session_header("x-session-id", SESSION_ID_MIN)
+  if stated then return stated end
+  if net and net.session_affinity then return net.session_affinity end
+
+  if not conf.session_from_body then return nil end
 
   local msgs = req.messages or req.input
   if type(msgs) ~= "table" then msgs = {} end
@@ -673,10 +810,13 @@ function Straiker:access(conf)
   ctx.straiker_request   = req
   ctx.straiker_model     = req.model
   ctx.straiker_streaming = req.stream == true
-  ctx.straiker_session   = conversation_id(conf, req)
+  -- Read HERE for the same reason as the header below: the answer is built in
+  -- phases where the request's headers can no longer be read.
+  ctx.straiker_network   = client_network()
+  ctx.straiker_session   = conversation_id(conf, req, ctx.straiker_network)
   -- Read HERE, in a real phase, because the streaming relay runs in a timer where
   -- `kong.request` is unavailable. See `hint_headers`.
-  ctx.straiker_cc_session = kong.request.get_header("x-claude-code-session-id")
+  ctx.straiker_cc_session = client_session_header("x-claude-code-session-id")
 
   if conf.debug_preamble then
     local sys, shape = req.system, type(req.system)
@@ -695,7 +835,8 @@ function Straiker:access(conf)
   -- A shallow copy: the enrichment must not reach the body Kong forwards upstream.
   local scored = {}
   for k, v in pairs(req) do scored[k] = v end
-  local verdict, err = score(conf, with_identity(conf, ctx, scored),
+  local verdict, err = score(conf,
+                             with_gateway(with_network(ctx, with_identity(conf, ctx, scored))),
                              ctx.straiker_cc_session)
   if not verdict then
     return degraded(conf, "request", err, req.model, ctx.straiker_streaming)
@@ -725,13 +866,22 @@ end
 -- --------------------------------------------------------------------------
 
 local function answer_envelope(conf, ctx, body, phase)
+  -- `network` and `gateway` go on the NESTED request, where they sit on the prompt's
+  -- own payload, so both halves of a turn describe the client and the gateway the
+  -- same way. A copy, so the request kept on `ngx.ctx` stays what the client sent.
+  local request = ctx.straiker_request
+  if type(request) == "table" then
+    local copy = {}
+    for k, v in pairs(request) do copy[k] = v end
+    request = with_gateway(with_network(ctx, copy))
+  end
   -- `session_id` at the envelope's OWN top level, because that is the only place it
   -- is read from; the nested request is for identification only.
   return with_identity(conf, ctx, {
     straiker_phase = phase,
     sse            = body,
     model          = ctx.straiker_model,
-    request        = ctx.straiker_request,
+    request        = request,
   })
 end
 

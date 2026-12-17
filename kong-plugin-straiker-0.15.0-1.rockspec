@@ -1,5 +1,5 @@
 package = "kong-plugin-straiker"
-version = "0.14.0-1"
+version = "0.15.0-1"
 supported_platforms = { "linux", "macosx" }
 source = {
    url = "file://./",
@@ -44,6 +44,21 @@ tools/check-plugin-layout.sh enforces it.
 
 Enable with:
   KONG_PLUGINS=bundled,straiker
+
+v0.15.0 -- the plugin tells Straiker more about the client. The request's
+User-Agent (first 200 characters, printable ASCII) and three session headers,
+x-session-affinity, x-parent-session-id and x-opencode-session-id, are added
+under network on the payload sent to Straiker, never on the upstream request.
+The same payload carries a gateway block with the gateway type, the Kong
+version, the Kong AI Gateway version where there is one, and this plugin's
+version. A network or gateway block the client put in its own body is
+replaced by the plugin's, not merged.
+A request with no x-claude-code-session-id and no session_id in its body is
+now filed under x-parent-session-id, then x-session-id, then x-session-affinity,
+before a session is derived, so a subagent lands in the session of the conversation that
+launched it. Session ids change for clients that send those headers. A
+malformed x-claude-code-session-id is now ignored: the header is used only
+when it is a plain token. No config changes.
 
 v0.14.0 -- buffered mode holds streamed answers on Kong AI Gateway 2.2 and
 later. That runtime turns response buffering off for a streamed request after
