@@ -1,5 +1,5 @@
 package = "kong-plugin-straiker"
-version = "0.15.0-1"
+version = "0.16.0-1"
 supported_platforms = { "linux", "macosx" }
 source = {
    url = "file://./",
@@ -44,6 +44,18 @@ tools/check-plugin-layout.sh enforces it.
 
 Enable with:
   KONG_PLUGINS=bundled,straiker
+
+v0.16.0 -- what the Consumer is decides the user. New principal setting
+(person, application, workload), set on a plugin instance scoped to the
+Consumer, its group or the Route. Unset keeps 0.15.0's attribution. An
+application's user is the end user it reports, else consumer:<name>; a
+workload's is always consumer:<name>; with principal set, the request's own
+identity fields are removed from the copy sent to Straiker. Always: a Consumer
+with only a custom_id is named by it, an anonymous fallback Consumer is not a
+user, a request cannot supply original, and user_name is added when the request
+names no user. New allowed_agent_names: the caller's own x-s6r-agent, only when
+listed. The gateway block adds principal and credential (the Consumer and Route
+by name).
 
 v0.15.0 -- the plugin tells Straiker more about the client. The request's
 User-Agent (first 200 characters, printable ASCII) and three session headers,

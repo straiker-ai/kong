@@ -196,6 +196,36 @@ return {
           one_of = { "anthropic.messages", "openai.chat" },
           description = "Optional x-s6r-format. Only breaks the messages-array tie.",
       } },
+
+      -- ---- what the caller IS, set where the caller is configured --------------
+      --
+      -- Kong authenticates credentials, not people or agents, so the admin says once
+      -- what a Consumer is. Configure these on a plugin instance scoped to the
+      -- Consumer, its Consumer Group or the Route, and Kong's own precedence picks the
+      -- most specific instance per request. Nothing the caller sends changes them.
+      { principal = {
+          -- Unset        the behaviour of every earlier release: the Consumer is the
+          --              user, and the request's own user fields reach Straiker beside it.
+          -- person       the Consumer is an employee and is the user, whatever the
+          --              request says.
+          -- application  the Consumer is an app: the user is the end user the request
+          --              reports (`user`, `safety_identifier`, `metadata.end_user_id`),
+          --              never the Consumer. With none, the Consumer is named as
+          --              `consumer:<name>` so the turn still says who sent it.
+          -- workload     a service with no human behind it: always `consumer:<name>`,
+          --              whatever the request says.
+          type = "string",
+          one_of = { "person", "application", "workload" },
+          description = "What the calling Consumer is: person, application (reports its end user) or workload (no human). Unset keeps the behaviour of earlier releases.",
+      } },
+      { allowed_agent_names = {
+          -- The agent decides the controls, so the caller's own x-s6r-agent is used
+          -- only when it is listed here, compared without regard to case. Empty, the
+          -- default, keeps the behaviour of every earlier release: the header is ignored.
+          type = "array", default = {},
+          elements = { type = "string", len_min = 1, len_max = 200 },
+          description = "Agent names the caller may choose with its own x-s6r-agent header. Empty: the header is ignored.",
+      } },
     } } },
   },
 }

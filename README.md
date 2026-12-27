@@ -93,6 +93,8 @@ The same copy carries a `gateway` block, so the release a deployment runs can be
 | `gateway.version` | The Kong version, as `kong.version` reports it. On Kong AI Gateway this is the Kong Gateway release underneath |
 | `gateway.ai_gateway_version` | The Kong AI Gateway version. Absent on Kong Gateway |
 | `gateway.plugin_version` | This plugin's version |
+| `gateway.principal` | The `principal` the instance sets, when it sets one (see [Who and which agent](#who-and-which-agent)) |
+| `gateway.credential` | The Consumer and Route by their names: `kind` (`kong_consumer`), `name` (username, else custom_id), `id`, `groups` (where the edition has Consumer Groups), `route`. Never a credential's secret |
 
 On the answer it rides on the nested `request`, beside `network`.
 
@@ -209,7 +211,9 @@ Declare `protocols: ["http", "https"]` on each route. With no `protocols`, Kong 
 | `session_from_body` | No | `true` | Read `session_id` from the body, or derive a stable session id, when the client sends no session header. See [Sessions](#sessions) |
 | `debug_preamble` | No | `false` | Log the system-prompt shape and lead, to explain client resolution. **Prints prompt content to the Kong log** |
 | `client` | No | — | Optional `x-s6r-client`. Leave unset on a shared gateway; set it on a single-app route |
-| `agent_ref` | No | — | Optional `x-s6r-agent`. Names **one** agent; scope it to a route |
+| `agent_ref` | No | — | Optional `x-s6r-agent`. Names **one** agent; scope it to a route, Consumer or Consumer Group |
+| `principal` | No | unset | What the calling Consumer is: `person`, `application` (reports its end user) or `workload` (no human). Unset keeps the behaviour of earlier releases. See [Who and which agent](#who-and-which-agent) |
+| `allowed_agent_names` | No | `[]` | Names the caller may choose with its own `x-s6r-agent`, compared without regard to case. Empty: the header is ignored, as in every earlier release |
 | `format_hint` | No | — | `anthropic.messages` or `openai.chat`. Only breaks the messages-array tie |
 
 ### Why the upstream credential lives here
@@ -221,6 +225,42 @@ Kong resolves `{vault://env/…}` only on fields declared `referenceable`, and `
 Leave `client` and `agent_ref` unset when one Kong fronts several different applications: Straiker identifies the client from the request's own system prompt, and pinning one value forces every surface onto it. Set them on a route that fronts exactly one known application, where structure alone would otherwise classify a chat assistant as the broader "autonomous agent" category.
 
 `agent_ref` names one agent, never a kind of agent — Straiker keys per-agent state on it, so sharing a value across several agents merges them into one.
+
+### Who and which agent
+
+Kong authenticates Consumers, not people or agents, so the admin says what a Consumer is where Consumers are configured: on a plugin instance **scoped to the Consumer** (or its Consumer Group, or the Route). Kong picks the most specific instance per request, so employees keep the route-wide instance and each application or job gets its own:
+
+```yaml
+plugins:
+- name: straiker                 # route-wide: every Consumer, as before
+  route: llm
+  config: {api_key: "{vault://env/straiker-api-key}", detect_url: https://api.prod.straiker.ai/api/v3/detect}
+- name: straiker                 # the Orders application's Consumer
+  consumer: orders-app
+  config:
+    api_key: "{vault://env/straiker-api-key}"
+    detect_url: https://api.prod.straiker.ai/api/v3/detect
+    principal: application
+    agent_ref: Orders
+    allowed_agent_names: ["Orders EU"]
+- name: straiker                 # a batch job
+  consumer: nightly-summaries
+  config: {api_key: "{vault://env/straiker-api-key}", detect_url: https://api.prod.straiker.ai/api/v3/detect, principal: workload, agent_ref: Nightly Summaries}
+```
+
+| `principal` | User recorded | Agent |
+|---|---|---|
+| unset (default) | As before: the Consumer's username, now else its custom_id; with no Consumer, `user_ref`. The request's own `user` fields still reach Straiker beside it | `agent_ref`, else what Straiker recognises (a coding agent), else `Autonomous (kong)` |
+| `person` | The Consumer, whatever the request says. With no Consumer, `user_ref`, else the end user the request reports | as above |
+| `application` | The end user the request reports: `user`, then `safety_identifier`, then `metadata.end_user_id`. With none, the Consumer as `consumer:<name>` | `agent_ref` |
+| `workload` | Always the Consumer as `consumer:<name>`, whatever the body says | `agent_ref` |
+
+- **The caller cannot rename itself.** A client's `x-s6r-agent` is used only when the instance lists it in `allowed_agent_names`; a repeated header or an unlisted name is ignored and the configured agent stands.
+- **With `principal` set, the request cannot name the user.** The client's `user`, `user_name`, `email` and similar fields are removed from the copy sent to Straiker (the model still receives the client's bytes), and the plugin sends the user as top-level `user_name` and as `original.processed.Meta.user`. Straiker reads a chat body's user from the top level and a relayed conversation's from `Meta`, so both carry the same value. With `principal` unset, those fields are relayed as before and `user_name` is added only when the request names no user.
+- **A request cannot supply `original`.** It is the plugin's own field and is always removed from what the client sent.
+- **An anonymous Consumer is nobody.** With `anonymous` set on the auth plugin, a request that failed authentication carries the fallback Consumer, no credential and `X-Anonymous-Consumer: true`. It is not recorded as a person.
+- **`consumer:` is not a person.** The prefix keeps an application's or a job's Consumer from being counted as an employee, while saying which Consumer sent the turn.
+- An end user an application reports is a label, not a login. A value that is a client's own session token (Claude Code's `user_…_session_…`, or JSON) is never taken for a person.
 
 ### Enable
 
@@ -386,7 +426,7 @@ docker build -f Dockerfile.konnect -t kong-straiker:latest .
 ### LuaRocks
 
 ```sh
-luarocks make kong-plugin-straiker-0.15.0-1.rockspec
+luarocks make kong-plugin-straiker-0.16.0-1.rockspec
 export KONG_PLUGINS=bundled,straiker
 kong reload
 ```
@@ -394,7 +434,7 @@ kong reload
 From a release (when published):
 
 ```sh
-luarocks install https://github.com/straiker-ai/kong/releases/download/v0.15.0/kong-plugin-straiker-0.15.0-1.all.rock
+luarocks install https://github.com/straiker-ai/kong/releases/download/v0.16.0/kong-plugin-straiker-0.16.0-1.all.rock
 ```
 
 ### Konnect hybrid
@@ -498,6 +538,18 @@ curl -i -X POST http://localhost:8000/v1/messages \
 You want HTTP 200 and `x-straiker-verdict: allow`. Keep `max_tokens` generous while testing: a reply truncated at `stop_reason: max_tokens` looks like a block at a glance.
 
 ---
+
+## Upgrading from 0.15.0
+
+No config changes are required, and with `principal` unset attribution stays what it was, except:
+
+- **A Consumer with only a custom_id is now named by it.** It used to record no user.
+- **An anonymous Consumer is no longer a user.** Traffic that failed authentication and fell back to the `anonymous` Consumer used to be recorded under that Consumer's username.
+- **A request can no longer supply `original`.** A Consumer without a username, or a caller on an unauthenticated route, could set `original.processed.Meta.user` and be recorded as anyone.
+- **A chat agent now sees the Consumer** when the request names no user of its own (`user_name` is added).
+- **New:** `principal` and `allowed_agent_names`, and `gateway.principal` / `gateway.credential` on every payload.
+
+To record an application's end users instead of its Consumer, or to keep a job's Consumer out of the people Straiker counts, add a Consumer-scoped instance with `principal: application` or `workload` ([Who and which agent](#who-and-which-agent)).
 
 ## Upgrading from 0.14.0
 
