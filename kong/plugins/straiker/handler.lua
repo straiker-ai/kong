@@ -80,7 +80,7 @@ local http  = require "resty.http"
 -- a captured request and a captured relay. A provider where ai-proxy genuinely
 -- reshapes the traffic would hand us its translation on both halves. If the raw
 -- client bytes must be guaranteed, keep ai-proxy off that route.
-local Straiker = { PRIORITY = 760, VERSION = "0.15.0" }
+local Straiker = { PRIORITY = 760, VERSION = "0.16.0" }
 
 -- ⚠️ **Kong's plugin sandbox is an allowlist, and two things this file used are not
 -- on it.** A handler delivered by the control plane (a Konnect custom policy of type
@@ -227,13 +227,17 @@ end
 -- logged at error level under `[timer-ng]` rather than under the plugin, and with
 -- nothing reaching Detect. Streaming mode was scoring the prompt and silently
 -- nothing else. Capture in `access`, where the phase is real, and carry the value.
-local function hint_headers(conf, session)
+local function hint_headers(conf, session, agent)
   local headers = {
     ["Content-Type"]  = "application/json",
     ["Authorization"] = "Bearer " .. conf.api_key,
   }
+  -- `agent` is what `agent_of` chose in `access`, carried like `session` and for the
+  -- same reason. Without it (a path that never ran `access`) the config alone decides.
+  local name = agent and agent.name
+  if not agent then name = conf.agent_ref end
   if conf.client      then headers["x-s6r-client"] = conf.client end
-  if conf.agent_ref   then headers["x-s6r-agent"]  = conf.agent_ref end
+  if name             then headers["x-s6r-agent"]  = name end
   if conf.format_hint then headers["x-s6r-format"] = conf.format_hint end
 
   -- Forwarded when the client sends it: it is how a coding session groups, and the
@@ -347,11 +351,25 @@ end
 -- Replaces a `gateway` block the body already carried, for the same reason as
 -- `network`. Merged, a caller on plain Kong Gateway, where this plugin sets no
 -- `ai_gateway_version`, could add one and be counted as running an AI Gateway release.
+--
+-- `principal` and `credential` say what the caller is and which Consumer it was, by
+-- the names its admin gave it: username or custom_id, the Consumer's id, its groups
+-- and the Route. Never a credential's secret. The user and the agent say who and what;
+-- this says which Consumer, so a session can be traced to it. Read in `access` and kept
+-- on `ngx.ctx`, which every phase that builds a payload still has.
 local function with_gateway(body)
   local info = { type = "kong", plugin_version = Straiker.VERSION }
   local version = kong.version
   if type(version) == "string" and version ~= "" then info.version = version end
   if AI_GATEWAY_VERSION then info.ai_gateway_version = AI_GATEWAY_VERSION end
+  local ctx = ngx.ctx
+  if ctx.straiker_principal then info.principal = ctx.straiker_principal end
+  local credential = ctx.straiker_credential
+  if credential then
+    local copy = {}
+    for k, v in pairs(credential) do copy[k] = v end
+    info.credential = copy
+  end
   body.gateway = info
   return body
 end
@@ -365,39 +383,173 @@ end
 -- Adding these does not change how the payload is classified: neither field is a
 -- format discriminator, so a Messages body enriched this way is still read as a
 -- Messages body. Verified rather than assumed.
--- Who the turn is about.
+-- Who the turn is about, decided once in `access` and kept on `ngx.ctx`.
 --
--- The Kong Consumer first. This plugin's priority (760) sits below the auth plugins
--- (key-auth 1250, jwt 1450), so on an authenticated route the consumer is already
--- resolved by the time `access` runs and it names the actual caller rather than the
--- route. `user_ref` is the static per-route fallback for routes with no auth.
+-- Kong authenticates credentials, not people, so `principal` -- set by the admin on
+-- the plugin instance scoped to the Consumer, its group or the Route -- says what the
+-- calling Consumer is:
+--
+--   unset        how every earlier release worked: the Consumer (its username, else
+--                its custom_id) is the user, and the request's own user fields still
+--                reach Straiker beside it.
+--   person       the Consumer is an employee and is the user, whatever the request says.
+--   application  the user is the end user the request reports, never the Consumer.
+--                With none, the Consumer is named as `consumer:<name>`.
+--   workload     no human: always `consumer:<name>`, whatever the body claims.
+--
+-- `consumer:` keeps a credential from being read as a person wherever users are
+-- listed or counted, while still saying which Consumer sent the turn. `user_ref` is
+-- the static fallback for a route with no auth.
+--
+-- ⚠️ **An `anonymous` Consumer is nobody.** An auth plugin configured with `anonymous`
+-- sets that Consumer when authentication FAILED: there is no credential, and the
+-- plugin marks the request `X-Anonymous-Consumer: true`. Counted as a person, every
+-- unauthenticated caller became one user named after the fallback Consumer.
 --
 -- ⚠️ **There is deliberately no `x-consumer-username` fallback.** Reading that header
 -- when no consumer resolves means that on an UNAUTHENTICATED route the caller picks
--- the name recorded against their own traffic -- `curl -H 'x-consumer-username: …'`
--- is the whole attack. An unauthenticated route has no identity to report, so the
--- honest answer there is `user_ref` or nothing.
---
--- Safe in every phase this is reached from: `access` for the prompt, `response` or
--- `log` for the answer. The streaming relay builds its payload in `log`, before the
--- timer, precisely because `kong.client` does not exist inside one.
-local function acting_user(conf)
-  local get_consumer = kong.client and kong.client.get_consumer
-  local consumer = get_consumer and get_consumer()
-  if consumer and consumer.username and consumer.username ~= "" then
-    return consumer.username
+-- the name recorded against their own traffic. A request with no Consumer is
+-- attributed to what it reports about its own end user, the way it always was, and
+-- that value travels as a label the request supplied, not as a Kong identity.
+local IDENTITY_MAX = 254
+
+-- The fields Straiker reads a user from at the top level of a body, plus `original`,
+-- which is this plugin's own. With `principal` set, the caller's copies never reach the
+-- DETECT payload: on a chat agent Straiker reads `user` before anything else, so a body
+-- that said `"user": "ceo@example.com"` would have been recorded as the CEO. With it
+-- unset only `original` is dropped, since a caller has no business supplying the
+-- plugin's own field, and the rest reach Straiker as they always did.
+local IDENTITY_KEYS = { "user", "user_name", "username", "principal", "_user",
+                        "useremail", "user_email", "email", "_email", "original" }
+
+local function plain_identity(v)
+  if type(v) ~= "string" then return nil end
+  v = string.match(v, "^%s*(.-)%s*$")
+  if v == "" or #v > IDENTITY_MAX or string.find(v, "%c") then return nil end
+  -- Claude Code packs its account and session into the user field it sends, as
+  -- `user_<hash>_account_<uuid>_session_<uuid>` or as JSON. Neither names a person.
+  if string.sub(v, 1, 1) == "{" or string.find(v, "_session_", 1, true) then return nil end
+  return v
+end
+
+local function reported_end_user(req)
+  if type(req) ~= "table" then return nil end
+  local meta = type(req.metadata) == "table" and req.metadata or {}
+  return plain_identity(req.user) or plain_identity(req.safety_identifier)
+      or plain_identity(meta.end_user_id)
+end
+
+local function authenticated_consumer()
+  local consumer = kong.client.get_consumer()
+  if not consumer then return nil end
+  if not kong.client.get_credential()
+     and kong.request.get_header("x-anonymous-consumer") == "true" then
+    return nil
   end
-  return conf.user_ref
+  return consumer
+end
+
+local function consumer_name(consumer)
+  if not consumer then return nil end
+  for _, field in ipairs({ "username", "custom_id" }) do
+    local v = consumer[field]
+    if type(v) == "string" and v ~= "" then return v end
+  end
+  return nil
+end
+
+-- The Consumer and Route this request came through, by name. Consumer groups are read
+-- where the edition has them; a missing function or no group leaves the field out.
+local function credential_of()
+  local cred = { kind = "kong_consumer" }
+  local described = false
+  local consumer = authenticated_consumer()
+  if consumer then
+    cred.name = consumer_name(consumer)
+    cred.id = consumer.id
+    described = true
+    local ok, groups = pcall(kong.client.get_consumer_groups)
+    if ok and type(groups) == "table" then
+      local names = {}
+      for _, group in ipairs(groups) do
+        if type(group) == "table" and type(group.name) == "string" then names[#names + 1] = group.name end
+      end
+      if #names > 0 then cred.groups = names end
+    end
+  end
+  local route = kong.router.get_route()
+  if route and type(route.name) == "string" and route.name ~= "" then
+    cred.route = route.name
+    described = true
+  end
+  return described and cred or nil
+end
+
+-- Read in `access`, where the Consumer and the request body both exist.
+local function resolve_user(conf, req)
+  local name = consumer_name(authenticated_consumer())
+  local as_credential = name and ("consumer:" .. name) or nil
+  if conf.principal == "workload" then
+    return as_credential or conf.user_ref
+  end
+  if conf.principal == "application" then
+    return reported_end_user(req) or as_credential or conf.user_ref
+  end
+  if conf.principal == "person" then
+    return name or conf.user_ref or reported_end_user(req)
+  end
+  -- Unset: the Consumer, else `user_ref`, as before. With neither, Straiker reads the
+  -- request's own user field, which is still relayed.
+  return name or conf.user_ref
+end
+
+-- Whether the request's own identity fields leave the DETECT copy. Only `original`
+-- when no `principal` is set, so attribution stays what it was; all of them otherwise.
+local function strips_request_identity(conf)
+  return conf.principal ~= nil
+end
+
+local function names_a_user(body)
+  for _, key in ipairs(IDENTITY_KEYS) do
+    if key ~= "original" and body[key] ~= nil then return true end
+  end
+  return false
+end
+
+-- The caller's own `x-s6r-agent`, only when the admin listed it on this plugin
+-- instance. The agent decides the controls, so an unlisted name -- or a repeated
+-- header, which arrives as a table -- is ignored and the configured agent stands.
+local AGENT_NAME_MAX = 200
+
+local function allowed_caller_agent(conf)
+  local list = conf.allowed_agent_names
+  if type(list) ~= "table" or #list == 0 then return nil end
+  local asked = kong.request.get_header("x-s6r-agent")
+  if type(asked) ~= "string" then return nil end
+  asked = string.match(asked, "^%s*(.-)%s*$")
+  if asked == "" or #asked > AGENT_NAME_MAX or string.find(asked, "[^ -~]") then return nil end
+  local folded = string.lower(asked)
+  for _, allowed in ipairs(list) do
+    if type(allowed) == "string" and string.lower(allowed) == folded then return asked end
+  end
+  return nil
+end
+
+local function agent_of(conf)
+  return { name = allowed_caller_agent(conf) or conf.agent_ref }
 end
 
 local function with_identity(conf, ctx, payload)
   if ctx.straiker_session then payload.session_id = ctx.straiker_session end
-  local user = acting_user(conf)
+  payload.original = nil
+  local user = ctx.straiker_user
   if user then
-    -- The one place Straiker looks for a user on a relayed request: v3 has no user
-    -- header at all, so the body is the only place a caller can name one. Without it
-    -- turns are attributed to nobody.
+    -- Both places Straiker reads a user from: `Meta` for a relayed conversation, the
+    -- top level for a chat body. v3 has no user header, so the body is the only place
+    -- to say it; without it turns are attributed to nobody. `user_name` is not written
+    -- over a user the request itself relayed (only possible with `principal` unset).
     payload.original = { processed = { Meta = { user = user } } }
+    if not names_a_user(payload) then payload.user_name = user end
   end
   return payload
 end
@@ -437,7 +589,7 @@ end
 --
 -- 2 and 6 read the body and are what `session_from_body` switches off. 1, 3, 4 and 5
 -- are headers and apply either way. `net` is what `client_network()` returned.
-local function conversation_id(conf, req, net)
+local function conversation_id(conf, req, net, user)
   -- Through the same check as the other session headers: taken as it came, a value
   -- with one byte that is not UTF-8 would make the payload invalid.
   local supplied = client_session_header("x-claude-code-session-id")
@@ -503,7 +655,7 @@ local function conversation_id(conf, req, net)
   -- scored in the same session, so two users who open with the same words must not
   -- share one: hashed on the words alone, the second user's copy of a blocked
   -- prompt comes back as a replay and is allowed.
-  local seed = tostring(acting_user(conf) or "") .. "\0" .. tostring(system or "")
+  local seed = tostring(user or "") .. "\0" .. tostring(system or "")
                .. "\0" .. first
   return "kong-" .. ngx.md5(seed)
 end
@@ -511,7 +663,7 @@ end
 -- Returns the decoded verdict, or nil plus an error string.
 -- `session` is the client's `x-claude-code-session-id`, captured in `access`; see
 -- `hint_headers` for why it cannot be read here.
-local function score(conf, payload, session)
+local function score(conf, payload, session, agent)
   local body = cjson.encode(payload)
   if not body then return nil, "could not encode the payload" end
   if #body > conf.max_body_bytes then
@@ -521,7 +673,7 @@ local function score(conf, payload, session)
   local httpc = http.new()
   httpc:set_timeout(conf.timeout_ms)
 
-  local headers = hint_headers(conf, session)
+  local headers = hint_headers(conf, session, agent)
   headers["Content-Length"] = #body
 
   local res, err = httpc:request_uri(conf.detect_url, {
@@ -805,6 +957,21 @@ function Straiker:access(conf)
     return
   end
 
+  -- Who and which agent, decided here where the Consumer, the headers and the body all
+  -- exist; every later phase, the streaming relay's timer included, reads these.
+  ctx.straiker_user       = resolve_user(conf, req)
+  ctx.straiker_agent      = agent_of(conf)
+  ctx.straiker_principal  = conf.principal
+  ctx.straiker_credential = credential_of()
+  -- With `principal` set, the caller's identity fields leave the copy kept for
+  -- Straiker; `original` always does. The body forwarded upstream is the client's raw
+  -- bytes, so the model still receives them.
+  if strips_request_identity(conf) then
+    for _, key in ipairs(IDENTITY_KEYS) do req[key] = nil end
+  else
+    req.original = nil
+  end
+
   -- Kept for the response phase and for the denial's shape. `stream` decides
   -- whether a block has to be rendered as SSE.
   ctx.straiker_request   = req
@@ -813,7 +980,7 @@ function Straiker:access(conf)
   -- Read HERE for the same reason as the header below: the answer is built in
   -- phases where the request's headers can no longer be read.
   ctx.straiker_network   = client_network()
-  ctx.straiker_session   = conversation_id(conf, req, ctx.straiker_network)
+  ctx.straiker_session   = conversation_id(conf, req, ctx.straiker_network, ctx.straiker_user)
   -- Read HERE, in a real phase, because the streaming relay runs in a timer where
   -- `kong.request` is unavailable. See `hint_headers`.
   ctx.straiker_cc_session = client_session_header("x-claude-code-session-id")
@@ -837,7 +1004,7 @@ function Straiker:access(conf)
   for k, v in pairs(req) do scored[k] = v end
   local verdict, err = score(conf,
                              with_gateway(with_network(ctx, with_identity(conf, ctx, scored))),
-                             ctx.straiker_cc_session)
+                             ctx.straiker_cc_session, ctx.straiker_agent)
   if not verdict then
     return degraded(conf, "request", err, req.model, ctx.straiker_streaming)
   end
@@ -917,7 +1084,7 @@ if MODE == "buffered" then
     if not body or body == "" then return end
 
     local verdict, err = score(conf, answer_envelope(conf, ctx, body, PHASE_BUFFERED),
-                               ctx.straiker_cc_session)
+                               ctx.straiker_cc_session, ctx.straiker_agent)
     if not verdict then
       return degraded(conf, "response", err, ctx.straiker_model, ctx.straiker_streaming)
     end
@@ -1004,6 +1171,7 @@ else
     -- Pulled out of ctx HERE, while the request still exists. The timer below gets
     -- a fresh ngx.ctx, so anything it needs has to be an upvalue by then.
     local cc_session = ctx.straiker_cc_session
+    local agent = ctx.straiker_agent
 
     -- ⚠️ Cosockets are UNAVAILABLE in `log_by_lua`. `resty.http` there fails with
     -- "API disabled in the context of log_by_lua*", the phase aborts, and the
@@ -1013,7 +1181,7 @@ else
     -- by the time a timer runs, the answer has long since left.
     local ok, err = timer_at(0, function(premature)
       if premature then return end
-      local verdict, serr = score(conf, payload, cc_session)
+      local verdict, serr = score(conf, payload, cc_session, agent)
       if not verdict then
         log_warn("relay scoring failed: %s", serr or "unknown")
       elseif blocked(verdict) then
