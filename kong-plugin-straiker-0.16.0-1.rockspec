@@ -1,5 +1,5 @@
 package = "kong-plugin-straiker"
-version = "0.15.0-1"
+version = "0.16.0-1"
 supported_platforms = { "linux", "macosx" }
 source = {
    url = "file://./",
@@ -44,6 +44,15 @@ tools/check-plugin-layout.sh enforces it.
 
 Enable with:
   KONG_PLUGINS=bundled,straiker
+
+v0.16.0 -- a request body the plugin cannot read as a JSON object counts as
+unscored. Such a body used to reach the upstream unscored, even with
+fail_closed: true. It is now refused when fail_closed is true, and stamped
+x-straiker-verdict: degraded when it is false. On a fail_closed route that
+includes file uploads and form POSTs, so give those endpoints their own route.
+Every method with a body is scored, not only POST. The answer is not scored
+when the request was not. A refusal says whether a body could not be
+inspected or Straiker was unreachable. No config changes.
 
 v0.15.0 -- the plugin tells Straiker more about the client. The request's
 User-Agent (first 200 characters, printable ASCII) and three session headers,

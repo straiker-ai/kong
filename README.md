@@ -119,14 +119,14 @@ A block is **HTTP 200** carrying an Anthropic-shaped assistant turn with `stop_r
 
 ### The verdict header
 
-Every response carries `x-straiker-verdict`:
+Every response carries `x-straiker-verdict`, except for a request other than POST with no body, or when both scoring flags are off:
 
 | Value | Meaning |
 | --- | --- |
 | `allow` | Scored, nothing fired |
 | `detect` | A control fired while the tenant is in detect mode. **Not** a block, by design |
 | `block` | Enforced. The answer was replaced |
-| `degraded` | Straiker was unreachable or errored, and `fail_closed` is false, so traffic passed **uninspected** |
+| `degraded` | Straiker was unreachable or errored, or the request body could not be read or parsed as JSON, and `fail_closed` is false, so traffic passed **uninspected** |
 | `unknown` | Straiker answered in a shape the plugin could not read. Also uninspected — treat as an incident |
 
 Alert on `degraded` and `unknown`. Both mean the control is not running while the traffic looks healthy.
@@ -183,12 +183,13 @@ The setting only removes fields, so a field added in a later release appears unt
 
 ### Routing is yours to scope
 
-The plugin scores any POST on a route it is attached to. **It does not inspect the path.** That is a deliberate change from 0.11.x, which hardcoded `/v1/messages$`, and it means route configuration now decides what gets scored.
+The plugin scores any request with a body on a route it is attached to, whatever its method. **It does not inspect the path.** That is a deliberate change from 0.11.x, which hardcoded `/v1/messages$`, and it means route configuration now decides what gets scored.
 
-Two things this matters for:
+Three things this matters for:
 
 - A plain Kong path is a **prefix** match, so `paths: ["/v1/messages"]` also captures `/v1/messages/count_tokens`. Use a regex path (`~/v1/messages$`) to separate them.
 - `count_tokens` replays the whole conversation but carries no system prompt. Scored, it double-counts every turn and cannot be identified as a coding agent. Give it its own route with `score_request: false` and `score_response: false`.
+- With `fail_closed: true`, a body that is not a JSON object is refused with the [HTTP 200 reply](#blocks) every block uses. That includes a file upload, a form POST and a POST with no body. Turning off only one of `score_request` and `score_response` does not change this. Give such an endpoint its own route, without the plugin or with both flags off.
 
 Declare `protocols: ["http", "https"]` on each route. With no `protocols`, Kong infers them from the service URL — an `https://` upstream makes the route HTTPS-only, and a plain-HTTP call is rejected at routing with `426 Upgrade Required` before any plugin phase runs.
 
@@ -199,10 +200,10 @@ Declare `protocols: ["http", "https"]` on each route. With no `protocols`, Kong 
 | `detect_url` | **Yes** | — | Straiker detect endpoint, e.g. `https://api.prod.straiker.ai/api/v3/detect`. Required rather than defaulted so pointing at the wrong environment is a deliberate act. Vault-referenceable |
 | `api_key` | **Yes** | — | Straiker integration key (`sk_agt_…`). Straiker's edge resolves it to your integration and derives the traffic's identity from it. Vault-referenceable |
 | `timeout_ms` | No | `8000` | Timeout for a synchronous scoring call |
-| `fail_closed` | No | `false` | Reject traffic when Straiker cannot be reached. Every fail-open path stamps `degraded` so a degraded control stays visible |
+| `fail_closed` | No | `false` | Refuse a request that cannot be scored, because Straiker cannot be reached or because the request body cannot be inspected. Every fail-open path stamps `degraded` so a degraded control stays visible |
 | `score_request` | No | `true` | Score the prompt. Turn off on `count_tokens` and other non-inference paths |
 | `score_response` | No | `true` | Score the model's answer |
-| `max_body_bytes` | No | `10485760` | Skip scoring above this size |
+| `max_body_bytes` | No | `10485760` | Largest body that is scored. A larger one cannot be inspected: refused with `fail_closed: true`, otherwise passed and stamped `degraded` |
 | `upstream_api_key` | No | — | Model credential the **gateway** holds, injected on the way out. Vault-referenceable |
 | `upstream_key_header` | No | `x-api-key` | Header to carry it. `x-api-key` for Anthropic, `authorization` for OpenAI-style |
 | `user_ref` | No | — | Fallback attribution, used only when no Kong Consumer is resolved. On an authenticated route the Consumer wins. Vault-referenceable |
@@ -386,7 +387,7 @@ docker build -f Dockerfile.konnect -t kong-straiker:latest .
 ### LuaRocks
 
 ```sh
-luarocks make kong-plugin-straiker-0.15.0-1.rockspec
+luarocks make kong-plugin-straiker-0.16.0-1.rockspec
 export KONG_PLUGINS=bundled,straiker
 kong reload
 ```
@@ -394,7 +395,7 @@ kong reload
 From a release (when published):
 
 ```sh
-luarocks install https://github.com/straiker-ai/kong/releases/download/v0.15.0/kong-plugin-straiker-0.15.0-1.all.rock
+luarocks install https://github.com/straiker-ai/kong/releases/download/v0.16.0/kong-plugin-straiker-0.16.0-1.all.rock
 ```
 
 ### Konnect hybrid
@@ -499,6 +500,16 @@ You want HTTP 200 and `x-straiker-verdict: allow`. Keep `max_tokens` generous wh
 
 ---
 
+## Upgrading from 0.15.0
+
+No config changes. Check your routes first if you use `fail_closed: true`.
+
+- **A request body the plugin cannot read as a JSON object now counts as unscored.** Up to 0.15.0 such a body went to the upstream unscored, even with `fail_closed: true`, and the response could still read `x-straiker-verdict: allow`. With `fail_closed: true` the request is now refused and does not reach the upstream. With `fail_closed: false` it still passes, and the header reads `degraded`.
+- **On a `fail_closed` route, file uploads and form POSTs are now refused.** They are not JSON, so they cannot be scored. If a route with the plugin also carries such an endpoint, move the endpoint to its own route. See [Routing is yours to scope](#routing-is-yours-to-scope).
+- **Every method is scored, not only POST.** A PUT, PATCH, DELETE or GET with a body is now scored and can be blocked. A request with no body still passes, unless it is a POST.
+- **The answer is not scored when the request was not.** If the request body could not be read, or a request had no body, the answer is no longer sent to Straiker. 0.15.0 sent it without the request it belonged to, including every `GET /v1/models` reply. On a fail-open route this means neither half of an unreadable request is scored, so alert on `degraded`. The response to a request other than POST with no body no longer carries `x-straiker-verdict`.
+- **The refusal says which problem it is.** `The request body could not be inspected` or `The model's answer could not be inspected` points at the body, which is not readable as JSON or is over `max_body_bytes`. `Straiker is unreachable` points at egress, the key or `timeout_ms`.
+
 ## Upgrading from 0.14.0
 
 No config changes.
@@ -551,7 +562,7 @@ No config changes. What you will notice:
 | — | `user_ref`, `session_from_body` — new, needed for attribution on a relayed body |
 | — | `client`, `agent_ref`, `format_hint` — new routing hints |
 
-5. **Scope the route paths yourself.** The old plugins matched `/v1/messages$` in code. This one scores any POST on its route, so use a regex path and give `count_tokens` its own route with scoring off.
+5. **Scope the route paths yourself.** The old plugins matched `/v1/messages$` in code. This one scores any request with a body on its route, so use a regex path and give `count_tokens` its own route with scoring off.
 6. **Re-upload to Konnect.** Hybrid: upload the new `schema.lua`. Dedicated Cloud Gateways: streamed plugins have no versioning, so upload under a new name, move the instances, then delete the old ones.
 
 ---
@@ -580,7 +591,12 @@ Straiker answered in a shape the plugin could not read, so nothing was enforced.
 
 ### `x-straiker-verdict: degraded`
 
-Straiker was unreachable or returned non-200. The plugin logs `… scoring failed: <reason>` at `warn`. Check egress to `detect_url`, the key, and `timeout_ms`.
+The request or the answer passed unscored. The plugin logs `… scoring failed: <reason>` at `warn`, and the reason says where to look:
+
+- **`unreadable body (…)`, `body is not a JSON object` or `payload above max_body_bytes (…)`:** the body could not be inspected, and Straiker was not contacted. The body was empty, is not JSON the plugin can parse, or was too large. If the endpoint is not meant to carry JSON, give it its own route.
+- **Anything else:** Straiker was unreachable or returned non-200. Check egress to `detect_url`, the key, and `timeout_ms`.
+
+With `fail_closed: true` the same requests are refused instead, and the reply's text names the problem.
 
 ### 401 from Straiker
 

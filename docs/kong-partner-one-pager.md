@@ -176,7 +176,7 @@ See the [repository README](https://github.com/straiker-ai/kong) for the upload 
 
 ## Enable the plugin
 
-Attach `straiker` to the route carrying LLM traffic. The plugin scores any POST on that route and does not inspect the path, so scope the route deliberately — a plain Kong path is a prefix match.
+Attach `straiker` to the route carrying LLM traffic. The plugin scores any request with a body on that route, whatever its method, and does not inspect the path, so scope the route deliberately — a plain Kong path is a prefix match.
 
 ### decK
 
@@ -238,10 +238,10 @@ curl -i -X POST \
 | `detect_url` | Yes | | Straiker detect endpoint. Vault-referenceable. |
 | `api_key` | Yes | | Straiker integration key. Vault-referenceable. |
 | `timeout_ms` | No | `8000` | Timeout for a synchronous scoring call. |
-| `fail_closed` | No | `false` | Reject traffic when Straiker cannot be reached. When false, traffic passes and the response is stamped `degraded`. |
+| `fail_closed` | No | `false` | Refuse a request that cannot be scored, because Straiker cannot be reached or because the request body cannot be inspected. When false, traffic passes and the response is stamped `degraded`. |
 | `score_request` | No | `true` | Score the prompt. Turn off on non-inference paths such as token counting. |
 | `score_response` | No | `true` | Score the model's answer. |
-| `max_body_bytes` | No | `10485760` | Skip scoring above this size. |
+| `max_body_bytes` | No | `10485760` | Largest body that is scored. A larger one cannot be inspected: refused when `fail_closed` is true, otherwise passed and stamped `degraded`. |
 | `upstream_api_key` | No | | Model credential the gateway holds, injected on the way out. Vault-referenceable. |
 | `upstream_key_header` | No | `x-api-key` | Header carrying it. Use `authorization` for OpenAI-style providers. |
 | `user_ref` | No | | Fallback attribution, used only when no Kong Consumer is resolved. Vault-referenceable. |
@@ -279,7 +279,7 @@ Keep `max_tokens` generous while testing: a reply truncated at `stop_reason: max
 | `allow` | Scored, nothing fired |
 | `detect` | A control fired while the tenant is in detect mode. Not a block |
 | `block` | Enforced; the answer was replaced |
-| `degraded` | Straiker unreachable or errored and `fail_closed` is false, so traffic passed uninspected |
+| `degraded` | Straiker unreachable or errored, or the request body could not be inspected, and `fail_closed` is false, so traffic passed uninspected |
 | `unknown` | Straiker answered in an unrecognized shape; also uninspected |
 
 Alert on `degraded` and `unknown`. Both return a healthy-looking 200 while the control is not running.
@@ -300,7 +300,7 @@ Verify `api_key` is valid for the environment `detect_url` points at, and that d
 
 ### Verdict is `degraded` or `unknown`
 
-`degraded` means Straiker was unreachable or returned an error; check egress, the key, and `timeout_ms`. `unknown` means the response could not be interpreted; check that `detect_url` points at a supported API version.
+`degraded` means Straiker was unreachable or returned an error, or the request body could not be inspected. The reason is in the Kong log, after `scoring failed:`. For a body problem check the request; otherwise check egress, the key, and `timeout_ms`. `unknown` means the response could not be interpreted; check that `detect_url` points at a supported API version.
 
 ### Large multimodal requests fail
 

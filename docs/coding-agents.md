@@ -62,7 +62,7 @@ Sessions are different: `x-claude-code-session-id` is used when the client sends
 
 ## Route scoping
 
-The plugin scores any POST on a route it is attached to; it does not inspect the path. Two consequences:
+The plugin scores any request with a body on a route it is attached to, whatever its method; it does not inspect the path. Two consequences:
 
 - A plain Kong path is a **prefix** match, so `paths: ["/v1/messages"]` also captures `/v1/messages/count_tokens`. Use `~/v1/messages$`.
 - Give `count_tokens` its own route with `score_request: false` and `score_response: false`. Claude Code fires it constantly, it replays the whole conversation, and it carries no system prompt — so scoring it double-counts every turn and classifies the traffic on structure alone.
@@ -93,7 +93,7 @@ Streamed plugins have no versioning. To change one, upload under a new name, mov
 
 ## Memory and disk
 
-Both modes hold a whole response in memory, so budget roughly 1 MB per concurrent request. `max_body_bytes` (10 MiB default) caps it; past the cap the turn is not scored and the fact is logged, while proxied traffic is unaffected.
+Both modes hold a whole response in memory, so budget roughly 1 MB per concurrent request. `max_body_bytes` (10 MiB default) caps it; past the cap the turn is not scored and the fact is logged. Traffic still passes, unless `fail_closed: true` refuses it: a request over the cap in both modes, an answer over the cap in `buffered` mode only.
 
 In `buffered` mode Kong also spills the upstream response to an nginx temp file once it exceeds the proxy buffers, which happens routinely with real coding-agent responses. Two implications: disk spill blocks the event loop, so alert on `an upstream response is buffered to a temporary file`; and model output is written to the data plane's filesystem, which matters if your traffic is regulated. Size `proxy_max_temp_file_size` deliberately rather than inheriting the default.
 
@@ -104,9 +104,9 @@ In `buffered` mode Kong also spills the upstream response to an nginx temp file 
 | `allow` | Scored, nothing fired |
 | `detect` | A control fired while the tenant is in detect mode. Not a block, by design |
 | `block` | Enforced; the answer was replaced |
-| `degraded` | Straiker unreachable or errored, `fail_closed` false — traffic passed **uninspected** |
+| `degraded` | Straiker unreachable or errored, or the request body could not be inspected, `fail_closed` false — traffic passed **uninspected** |
 | `unknown` | Straiker answered in a shape the plugin could not read — also **uninspected** |
-| *(no header)* | The plugin is not on this route, or the request never reached it |
+| *(no header)* | The plugin is not on this route, the request never reached it, or it was a request other than POST with no body |
 
 `degraded` and `unknown` are the ones that matter: both look like a healthy 200 while the control is not running. `fail_closed: true` turns a `degraded` into a rejection instead, which is the right choice for unattended CI and the wrong one for interactive developers.
 

@@ -80,7 +80,7 @@ local http  = require "resty.http"
 -- a captured request and a captured relay. A provider where ai-proxy genuinely
 -- reshapes the traffic would hand us its translation on both halves. If the raw
 -- client bytes must be guaranteed, keep ai-proxy off that route.
-local Straiker = { PRIORITY = 760, VERSION = "0.15.0" }
+local Straiker = { PRIORITY = 760, VERSION = "0.16.0" }
 
 -- ⚠️ **Kong's plugin sandbox is an allowlist, and two things this file used are not
 -- on it.** A handler delivered by the control plane (a Konnect custom policy of type
@@ -508,14 +508,15 @@ local function conversation_id(conf, req, net)
   return "kong-" .. ngx.md5(seed)
 end
 
--- Returns the decoded verdict, or nil plus an error string.
+-- Returns the decoded verdict, or nil, an error string, and `true` when nothing was
+-- sent: Straiker was never contacted, so a denial must not say that it is unreachable.
 -- `session` is the client's `x-claude-code-session-id`, captured in `access`; see
 -- `hint_headers` for why it cannot be read here.
 local function score(conf, payload, session)
   local body = cjson.encode(payload)
-  if not body then return nil, "could not encode the payload" end
+  if not body then return nil, "could not encode the payload", true end
   if #body > conf.max_body_bytes then
-    return nil, "payload above max_body_bytes (" .. #body .. ")"
+    return nil, "payload above max_body_bytes (" .. #body .. ")", true
   end
 
   local httpc = http.new()
@@ -701,14 +702,33 @@ local function stamp(label)
   kong.response.set_header(VERDICT_HEADER, label)
 end
 
+-- The body that failed to parse cannot say whether the client streams, but the
+-- denial still has to match what it asked for. The upstream's lenient parser
+-- would honour a `"stream": true` in those bytes, so look for it there.
+local function wants_stream(raw)
+  if raw and raw:find('"stream"%s*:%s*true') then return true end
+  local accept = kong.request.get_header("accept")
+  return type(accept) == "string" and accept:find("text/event-stream", 1, true) ~= nil
+end
+
+-- What a fail-closed denial tells the client. The first sends whoever reads it to
+-- egress and the key. The other two are for a body Straiker was never sent, where the
+-- place to look is the request or the answer itself.
+local DENIED_UNREACHABLE = "Straiker is unreachable and this gateway is fail-closed."
+local DENIED_REQUEST     = "The request body could not be inspected and this gateway is fail-closed."
+local DENIED_ANSWER      = "The model's answer could not be inspected and this gateway is fail-closed."
+
 -- A degraded control must stay visible. Silence here is what makes an outage look
 -- like a clean allow, which is the failure this whole artifact exists to catch.
-local function degraded(conf, phase, err, model, streaming)
+-- `text` is the denial's, for a cause other than Straiker being out of reach.
+local function degraded(conf, phase, err, model, streaming, text)
   log_warn("%s scoring failed: %s", phase, err or "unknown")
   record(phase, "degraded")
   if conf.fail_closed then
-    return deny("Straiker is unreachable and this gateway is fail-closed.",
-                model, streaming)
+    -- The denial is a synthetic 200; without this the streaming relay would
+    -- submit it to Straiker as the model's answer.
+    ngx.ctx.straiker_denied = true
+    return deny(text or DENIED_UNREACHABLE, model, streaming)
   end
   stamp("degraded")
 end
@@ -775,12 +795,6 @@ function Straiker:access(conf)
   -- EITHER half is scored; only the scoring call itself is gated, further down.
   if not (conf.score_request or conf.score_response) then return end
 
-  -- Nothing to score on a GET. The Claude desktop app probes `GET /v1/models` before
-  -- it will accept a gateway at all, and without this that probe logged a warning
-  -- about a missing body on every discovery call -- noise that would bury the real
-  -- one below.
-  if kong.request.get_method() ~= "POST" then return end
-
   -- ⚠️ **The argument is the difference between reading a big body and silently
   -- not inspecting it.** Bare `get_raw_body()` returns nil the moment nginx spills
   -- the body to a temp file -- which it does above `client_body_buffer_size`, only
@@ -790,19 +804,41 @@ function Straiker:access(conf)
   -- yield between them. Bounded by the same `max_body_bytes` the scorer uses, so
   -- one setting governs both and we never read something we would then refuse.
   local raw, body_err = kong.request.get_raw_body(conf.max_body_bytes)
+
+  -- Nothing to score on a bodiless GET. The Claude desktop app probes
+  -- `GET /v1/models` before it will accept a gateway at all, and without this that
+  -- probe logged a warning about a missing body on every discovery call -- noise
+  -- that would bury the real one below.
+  --
+  -- ⚠️ **Skip on "no body", not on "not POST", and decide by reading it.** This
+  -- used to return for every method but POST, so a PUT or PATCH carrying a prompt
+  -- reached the model with no check and no `fail_closed`. Framing headers are not
+  -- a substitute: HTTP/2 carries a body with neither Content-Length nor
+  -- Transfer-Encoding.
+  if raw == "" and kong.request.get_method() ~= "POST" then return end
+
   if not raw or raw == "" then
     -- Reaching here now means genuinely unreadable or over the cap, not merely
     -- large. That is an UNSCORED request, so it answers to `fail_closed` like any
     -- other degraded check rather than quietly proxying -- which is what it used
     -- to do, in the one case where the body was too big to be boring.
     return degraded(conf, "request",
-                    "unreadable body (" .. (body_err or "empty body") .. ")", nil, false)
+                    "unreadable body (" .. (body_err or "empty body") .. ")", nil,
+                    wants_stream(raw), DENIED_REQUEST)
   end
 
+  -- ⚠️ **A body this parser rejects is an UNSCORED request, not a boring one.**
+  -- The upstream parses the original bytes with its own, often more lenient,
+  -- parser: lone surrogates, UTF-16, deeper nesting. Quietly forwarding here let a
+  -- prompt reach the model uninspected even on a fail-closed gateway, so it answers
+  -- to `fail_closed` and stamps `degraded` like every other unscored path.
+  --
+  -- Either half counts: with only `score_response` on, the answer would otherwise
+  -- be scored with no request to classify it against.
   local req = cjson.decode(raw)
   if type(req) ~= "table" then
-    log_warn("request body is not JSON; forwarding unscored")
-    return
+    return degraded(conf, "request", "body is not a JSON object", nil,
+                    wants_stream(raw), DENIED_REQUEST)
   end
 
   -- Kept for the response phase and for the denial's shape. `stream` decides
@@ -835,11 +871,12 @@ function Straiker:access(conf)
   -- A shallow copy: the enrichment must not reach the body Kong forwards upstream.
   local scored = {}
   for k, v in pairs(req) do scored[k] = v end
-  local verdict, err = score(conf,
-                             with_gateway(with_network(ctx, with_identity(conf, ctx, scored))),
-                             ctx.straiker_cc_session)
+  local verdict, err, unsent = score(conf,
+                                     with_gateway(with_network(ctx, with_identity(conf, ctx, scored))),
+                                     ctx.straiker_cc_session)
   if not verdict then
-    return degraded(conf, "request", err, req.model, ctx.straiker_streaming)
+    return degraded(conf, "request", err, req.model, ctx.straiker_streaming,
+                    unsent and DENIED_REQUEST)
   end
 
   local label = verdict_label(verdict) or "unknown"
@@ -900,6 +937,9 @@ if MODE == "buffered" then
     -- A pre-call block still runs the later phases, so without this Straiker would
     -- see two turns for a request that never reached the model.
     if ctx.straiker_denied then return end
+    -- No parsed request (bodiless, unreadable or unparseable): the answer would be
+    -- classified against nothing, and access already stamped what happened.
+    if not ctx.straiker_request then return end
 
     -- ⚠️ **An upstream ERROR is not the model's answer.** Without this a 400, 401, 429 or
     -- 502 has its error JSON posted as `sse` and scored as though the model had said it.
@@ -916,10 +956,11 @@ if MODE == "buffered" then
     local body = kong.service.response.get_raw_body()
     if not body or body == "" then return end
 
-    local verdict, err = score(conf, answer_envelope(conf, ctx, body, PHASE_BUFFERED),
-                               ctx.straiker_cc_session)
+    local verdict, err, unsent = score(conf, answer_envelope(conf, ctx, body, PHASE_BUFFERED),
+                                       ctx.straiker_cc_session)
     if not verdict then
-      return degraded(conf, "response", err, ctx.straiker_model, ctx.straiker_streaming)
+      return degraded(conf, "response", err, ctx.straiker_model, ctx.straiker_streaming,
+                      unsent and DENIED_ANSWER)
     end
 
     local label = verdict_label(verdict) or "unknown"
@@ -942,6 +983,7 @@ else
     local ctx = ngx.ctx
     if ctx.straiker_denied then return end
     if ctx.straiker_skip_relay then return end
+    if not ctx.straiker_request then return end
 
     -- ⚠️ **An upstream ERROR is not the model's answer, and this half had no such
     -- check while the buffered half did.** Without it a 400, 401, 429 or 502 has
